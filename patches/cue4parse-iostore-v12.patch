@@ -1,10 +1,12 @@
 diff --git a/CUE4Parse.Tests/Fixtures/Tests/IoStoreVersion12LayoutTests.cs b/CUE4Parse.Tests/Fixtures/Tests/IoStoreVersion12LayoutTests.cs
 new file mode 100644
-index 0000000..b0f3960
+index 0000000..845befa
 --- /dev/null
 +++ b/CUE4Parse.Tests/Fixtures/Tests/IoStoreVersion12LayoutTests.cs
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,173 @@
 +using System.Buffers.Binary;
++using System.Text;
++using CUE4Parse.Encryption.Aes;
 +using CUE4Parse.UE4.Exceptions;
 +using CUE4Parse.UE4.IO;
 +using CUE4Parse.UE4.IO.Objects;
@@ -57,6 +59,94 @@ index 0000000..b0f3960
 +        Assert.Throws<ParserException>(() => FIoStoreTocVersion12Layout.Read(archive));
 +    }
 +
++    [Theory]
++    [InlineData(EIoStoreTocReadOptions.ReadDirectoryIndex)]
++    [InlineData(EIoStoreTocReadOptions.ReadAll)]
++    public void MountCtrContainerAfterKeySubmission(EIoStoreTocReadOptions readOptions)
++    {
++        // All keys, IVs, names, and payload bytes in this fixture are synthetic.
++        var key = new FAesKey(Enumerable.Range(1, 32).Select(value => (byte) value).ToArray());
++        var wrongKey = new FAesKey(new byte[32]);
++        var blockIv = new byte[12]; blockIv[0] = 1;
++        var idsIv = new byte[12]; idsIv[0] = 2;
++        var metaIv = new byte[12]; metaIv[0] = 3;
++        var payload = Enumerable.Range(0, 16).Select(value => (byte) value).ToArray();
++        var encryptedPayload = payload.ToArray();
++        encryptedPayload.AsSpan().CryptCtrInPlace(key, blockIv);
++
++        using var directoryStream = new MemoryStream();
++        using (var writer = new BinaryWriter(directoryStream, Encoding.UTF8, leaveOpen: true))
++        {
++            WriteString("../../../Synthetic/");
++            writer.Write(1); // directories
++            writer.Write(uint.MaxValue); writer.Write(uint.MaxValue); writer.Write(uint.MaxValue); writer.Write(0u);
++            writer.Write(1); // files
++            writer.Write(0u); writer.Write(uint.MaxValue); writer.Write(0u);
++            writer.Write(1); // strings
++            WriteString("Test.uasset");
++
++            void WriteString(string value)
++            {
++                writer.Write(value.Length + 1);
++                writer.Write(Encoding.ASCII.GetBytes(value));
++                writer.Write((byte) 0);
++            }
++        }
++        var directory = directoryStream.ToArray();
++        Array.Resize(ref directory, (directory.Length + 15) & ~15);
++        directory.AsSpan().CryptCtrInPlace(key, idsIv, initialBlockIndex: 1);
++
++        var ids = new byte[16];
++        BinaryPrimitives.WriteUInt64LittleEndian(ids, 1234);
++        ids[11] = (byte) EIoChunkType5.ExportBundleData;
++        ids.AsSpan().CryptCtrInPlace(key, idsIv);
++        var metadata = new byte[32];
++        metadata[0] = 42;
++        metadata.AsSpan().CryptCtrInPlace(key, metaIv);
++
++        var toc = new byte[144 + ids.Length + 10 + 12 + 36 + directory.Length + metadata.Length];
++        FIoStoreTocHeader.TOC_MAGIC.CopyTo(toc, 0);
++        toc[16] = (byte) EIoStoreTocVersion.Version12;
++        Set(20, 144); Set(24, 1); Set(28, 1); Set(32, 12); Set(44, 65536);
++        Set(48, (uint) directory.Length); Set(52, 1);
++        BinaryPrimitives.WriteUInt64LittleEndian(toc.AsSpan(88), ulong.MaxValue);
++        toc[80] = (byte) (EIoContainerFlags.Encrypted | EIoContainerFlags.Indexed);
++        toc[81] = (byte) EIoEncryptionMethod.AES_CTR;
++        Set(104, 1); Set(108, (uint) ids.Length); Set(112, (uint) metadata.Length);
++        ids.CopyTo(toc, 144);
++        toc[144 + ids.Length + 9] = (byte) payload.Length;
++        var blockOffset = 144 + ids.Length + 10;
++        toc[blockOffset + 5] = (byte) payload.Length;
++        toc[blockOffset + 8] = (byte) payload.Length;
++        blockIv.CopyTo(toc, blockOffset + 12);
++        idsIv.CopyTo(toc, blockOffset + 24);
++        metaIv.CopyTo(toc, blockOffset + 36);
++        directory.CopyTo(toc, blockOffset + 48);
++        metadata.CopyTo(toc, blockOffset + 48 + directory.Length);
++
++        using var reader = new IoStoreReader("fixture.utoc", new MemoryStream(toc), new MemoryStream(encryptedPayload),
++            readOptions, new VersionContainer(EGame.GAME_UE6_0));
++        Assert.True(reader.TocResource.RequiresMetadataDecryption);
++        Assert.Empty(reader.TocResource.ChunkIds);
++        Assert.False(reader.TestAesKey(wrongKey));
++        reader.AesKey = wrongKey;
++        Assert.Throws<InvalidAesKeyException>(() => reader.Mount(StringComparer.OrdinalIgnoreCase));
++        Assert.True(reader.TocResource.RequiresMetadataDecryption);
++        Assert.True(reader.TestAesKey(key));
++        reader.AesKey = key;
++        reader.Mount(StringComparer.OrdinalIgnoreCase);
++        Assert.Single(reader.Files);
++        var chunkId = Assert.Single(reader.TocResource.ChunkIds);
++        Assert.Equal(1234UL, chunkId.ChunkId);
++        if (readOptions.HasFlag(EIoStoreTocReadOptions.ReadTocMeta))
++            Assert.Equal((byte) 42, Assert.Single(reader.TocResource.ChunkMetas!).ChunkHash.Hash[0]);
++        else
++            Assert.Null(reader.TocResource.ChunkMetas);
++        Assert.Equal(payload, reader.Read(chunkId));
++
++        void Set(int offset, uint value) => BinaryPrimitives.WriteUInt32LittleEndian(toc.AsSpan(offset), value);
++    }
++
 +    private static byte[] CreateToc(bool encrypted)
 +    {
 +        // The layout is synthetic; it contains no game data or encryption keys.
@@ -88,19 +178,92 @@ index 0000000..b0f3960
 +    }
 +}
 diff --git a/CUE4Parse/UE4/IO/IoStoreReader.cs b/CUE4Parse/UE4/IO/IoStoreReader.cs
-index 39daae6..369b622 100644
+index 39daae6..ac90b42 100644
 --- a/CUE4Parse/UE4/IO/IoStoreReader.cs
 +++ b/CUE4Parse/UE4/IO/IoStoreReader.cs
-@@ -132,7 +132,8 @@ public IoStoreReader(FArchive tocStream, Func<string, FArchive> openContainerStr
+@@ -26,7 +26,7 @@ public partial class IoStoreReader : AbstractAesVfsReader
+     public readonly IReadOnlyList<FArchive> ContainerStreams;
+ 
+     public readonly FIoStoreTocResource TocResource;
+-    public readonly Dictionary<FIoChunkId, FIoOffsetAndLength>? TocImperfectHashMapFallback;
++    public Dictionary<FIoChunkId, FIoOffsetAndLength>? TocImperfectHashMapFallback;
+     private Lazy<FIoContainerHeader?> _containerHeader;
+     private int _packageDataChunkCount = -1;
+     public FIoContainerHeader? ContainerHeader => _containerHeader.Value;
+@@ -34,6 +34,8 @@ public partial class IoStoreReader : AbstractAesVfsReader
+ 
+     internal int GetPackageDataChunkCount()
+     {
++        if (TocResource.RequiresMetadataDecryption)
++            return (int) TocResource.Header.TocEntryCount;
+         if (_packageDataChunkCount >= 0)
+             return _packageDataChunkCount;
+ 
+@@ -111,6 +113,16 @@ public IoStoreReader(FArchive tocStream, Func<string, FArchive> openContainerStr
+ 
+         Length += containerStreams.Sum(x => x.Length);
+         ContainerStreams = containerStreams;
++        if (!TocResource.RequiresMetadataDecryption) BuildImperfectHashMap();
++        if (TocResource.Header.Version > EIoStoreTocVersion.ContainerEncryptionMethod &&
++            TocResource.Header.Version != EIoStoreTocVersion.Version12)
++        {
++            Log.Warning("Io Store \"{0}\" has unsupported version {1}", Path, (int) TocResource.Header.Version);
++        }
++    }
++
++    private void BuildImperfectHashMap()
++    {
+         if (TocResource.ChunkPerfectHashSeeds != null)
+         {
+             TocImperfectHashMapFallback = new();
+@@ -132,10 +144,6 @@ public IoStoreReader(FArchive tocStream, Func<string, FArchive> openContainerStr
                  }
              }
  #endif
 -        if (TocResource.Header.Version > EIoStoreTocVersion.Latest)
-+        if (TocResource.Header.Version > EIoStoreTocVersion.ContainerEncryptionMethod &&
-+            TocResource.Header.Version != EIoStoreTocVersion.Version12)
+-        {
+-            Log.Warning("Io Store \"{0}\" has unsupported version {1}", Path, (int) TocResource.Header.Version);
+-        }
+     }
+ 
+     public override byte[] Extract(VfsEntry entry, FByteBulkDataHeader? header = null)
+@@ -165,6 +173,11 @@ public override byte[] Extract(VfsEntry entry, FByteBulkDataHeader? header = nul
+ 
+     public bool TryResolve(FIoChunkId chunkId, out FIoOffsetAndLength outOffsetLength)
+     {
++        if (TocResource.RequiresMetadataDecryption)
++        {
++            outOffsetLength = default;
++            return false;
++        }
+         if (TocResource.ChunkPerfectHashSeeds != null)
          {
-             Log.Warning("Io Store \"{0}\" has unsupported version {1}", Path, (int) TocResource.Header.Version);
-         }
+             var chunkCount = TocResource.Header.TocEntryCount;
+@@ -447,6 +460,14 @@ public override void Mount(StringComparer pathComparer)
+         var watch = new Stopwatch();
+         watch.Start();
+ 
++        if (TocResource.RequiresMetadataDecryption)
++        {
++            if (AesKey is not { } key || !TestAesKey(key))
++                throw new InvalidAesKeyException("IoStore v12 metadata requires a valid AES key");
++            TocResource.DecryptVersion12Metadata(key);
++            BuildImperfectHashMap();
++        }
++
+         ProcessIndex(pathComparer);
+         InitializeContainerHeader();
+ 
+@@ -508,6 +529,9 @@ protected override byte[] DecryptBytes(byte[] bytes, int beginOffset, int count,
+         if (!isIndex)
+             throw new InvalidOperationException("AES-CTR IoStore data requires a compression-block IV.");
+ 
++        if (TocResource.Version12Layout?.HasEncryptedMetadata == true)
++            return TocResource.DecryptVersion12DirectoryIndex(bytes, beginOffset, count, key);
++
+         var directoryIndexIv = TocResource.EncryptionIVs[^1];
+         return bytes.CryptCtr(beginOffset, count, key, directoryIndexIv.Bytes);
+     }
 diff --git a/CUE4Parse/UE4/IO/Objects/FIoStoreTocHeader.cs b/CUE4Parse/UE4/IO/Objects/FIoStoreTocHeader.cs
 index 6869474..f4f053c 100644
 --- a/CUE4Parse/UE4/IO/Objects/FIoStoreTocHeader.cs
@@ -153,32 +316,103 @@ index 6869474..f4f053c 100644
  
          Ar.Position = Ar.Position.Align(4);
 diff --git a/CUE4Parse/UE4/IO/Objects/FIoStoreTocResource.cs b/CUE4Parse/UE4/IO/Objects/FIoStoreTocResource.cs
-index ca7f28e..ade1741 100644
+index ca7f28e..8842309 100644
 --- a/CUE4Parse/UE4/IO/Objects/FIoStoreTocResource.cs
 +++ b/CUE4Parse/UE4/IO/Objects/FIoStoreTocResource.cs
-@@ -29,6 +29,7 @@ public class FIoStoreTocResource
+@@ -21,7 +21,7 @@ public class FIoStoreTocResource
+     {
+         private readonly FArchive? _tocAr;
+         public readonly FIoStoreTocHeader Header;
+-        public readonly FIoChunkId[] ChunkIds;
++        public FIoChunkId[] ChunkIds;
+         public readonly FIoOffsetAndLength[] ChunkOffsetLengths;
+         public readonly int[]? ChunkPerfectHashSeeds;
+         public readonly int[]? ChunkIndicesWithoutPerfectHash;
+@@ -29,6 +29,14 @@ public class FIoStoreTocResource
          public readonly CompressionMethod[] CompressionMethods;
          public readonly EIoEncryptionMethod EncryptionMethod;
          public readonly FIoStoreEncryptionIV[] EncryptionIVs;
 +        public readonly FIoStoreTocVersion12Layout? Version12Layout;
++        private readonly FIoStoreEncryptionIV? _chunkIdsIv;
++        private readonly FIoStoreEncryptionIV? _entryMetadataIv;
++        private readonly byte[]? _encryptedChunkIds;
++        private readonly byte[]? _encryptedEntryMetadata;
++        private readonly object _metadataLock = new();
++        private volatile bool _metadataDecrypted;
++        public bool RequiresMetadataDecryption => _encryptedChunkIds is not null && !_metadataDecrypted;
  
          public byte[]? GetDirectoryIndexBuffer()
          {
-@@ -67,6 +68,13 @@ public FIoStoreTocResource(FArchive Ar, EIoStoreTocReadOptions readOptions = EIo
+@@ -48,7 +56,7 @@ public class FIoStoreTocResource
+         }
+         public readonly long DirectoryIndexBufferOffset = -1;
+         public readonly long DirectoryIndexBufferSize = -1;
+-        public readonly FIoStoreTocEntryMeta[]? ChunkMetas;
++        public FIoStoreTocEntryMeta[]? ChunkMetas;
+ 
+         public FIoStoreTocResource(FArchive Ar, EIoStoreTocReadOptions readOptions = EIoStoreTocReadOptions.Default)
+         {
+@@ -67,6 +75,11 @@ public FIoStoreTocResource(FArchive Ar, EIoStoreTocReadOptions readOptions = EIo
              // Header
              Header = new FIoStoreTocHeader(archive);
  
 +            if (Header.Version == EIoStoreTocVersion.Version12)
 +            {
 +                Version12Layout = new FIoStoreTocVersion12Layout(archive, Header);
-+                if (Version12Layout.HasEncryptedMetadata)
-+                    throw new ParserException(Ar, "IoStore v12 AES-CTR metadata is encrypted; its layout is valid, but decryption is not supported yet");
 +            }
 +
              if (Header.Version < EIoStoreTocVersion.PartitionSize)
              {
                  Header.PartitionCount = 1;
-@@ -184,13 +192,12 @@ public FIoStoreTocResource(FArchive Ar, EIoStoreTocReadOptions readOptions = EIo
+@@ -80,7 +93,15 @@ public FIoStoreTocResource(FArchive Ar, EIoStoreTocReadOptions readOptions = EIo
+             }
+ 
+             // Chunk IDs
+-            ChunkIds = archive.ReadArray<FIoChunkId>((int) Header.TocEntryCount);
++            if (Version12Layout?.HasEncryptedMetadata == true)
++            {
++                _encryptedChunkIds = archive.ReadBytes(checked((int) Header.TocChunkIdsSize));
++                ChunkIds = [];
++            }
++            else
++            {
++                ChunkIds = archive.ReadArray<FIoChunkId>((int) Header.TocEntryCount);
++            }
+ 
+             // Chunk offsets
+             ChunkOffsetLengths = archive.ReadArray<FIoOffsetAndLength>((int) Header.TocEntryCount);
+@@ -132,7 +153,7 @@ public FIoStoreTocResource(FArchive Ar, EIoStoreTocReadOptions readOptions = EIo
+                 }
+             }
+ 
+-            var directoryIndexIVCount = Header.ContainerFlags.HasFlag(EIoContainerFlags.Indexed) ? 1 : 0;
++            var directoryIndexIVCount = Version12Layout?.HasEncryptedMetadata != true && Header.ContainerFlags.HasFlag(EIoContainerFlags.Indexed) ? 1 : 0;
+             var expectedIVCount = Header.EncryptionMethod == EIoEncryptionMethod.AES_CTR ? Header.TocCompressedBlockEntryCount + directoryIndexIVCount : 0;
+ 
+             if (Header.EncryptionIVCount != expectedIVCount)
+@@ -140,6 +161,11 @@ public FIoStoreTocResource(FArchive Ar, EIoStoreTocReadOptions readOptions = EIo
+ 
+             EncryptionMethod = Header.EncryptionMethod;
+             EncryptionIVs = Header.EncryptionIVCount > 0 ? archive.ReadArray((int)Header.EncryptionIVCount, () => new FIoStoreEncryptionIV(archive)) : [];
++            if (Version12Layout?.HasEncryptedMetadata == true)
++            {
++                _chunkIdsIv = new FIoStoreEncryptionIV(archive);
++                _entryMetadataIv = new FIoStoreEncryptionIV(archive);
++            }
+ 
+             // Compression methods
+             unsafe
+@@ -170,7 +196,8 @@ public FIoStoreTocResource(FArchive Ar, EIoStoreTocReadOptions readOptions = EIo
+                 var hashSize = archive.Read<int>();
+                 // tocSignature and blockSignature both byte[hashSize]
+                 // and ChunkBlockSignature of FSHAHash[Header.TocCompressedBlockEntryCount]
+-                archive.Position += hashSize + hashSize + FSHAHash.SIZE * Header.TocCompressedBlockEntryCount;
++                archive.Position += (long) hashSize * (Version12Layout?.HasEncryptedMetadata == true ? 3 : 2) +
++                                    (long) FSHAHash.SIZE * Header.TocCompressedBlockEntryCount;
+ 
+                 // You could verify hashes here but nah
+             }
+@@ -184,21 +211,22 @@ public FIoStoreTocResource(FArchive Ar, EIoStoreTocReadOptions readOptions = EIo
                  {
                      DirectoryIndexBufferOffset = archive.Position;
                  }
@@ -196,9 +430,70 @@ index ca7f28e..ade1741 100644
              // Meta
              if (readOptions.HasFlag(EIoStoreTocReadOptions.ReadTocMeta))
              {
+-                var replacedIoChunkHashWithIoHash = Header.Version >= EIoStoreTocVersion.ReplaceIoChunkHashWithIoHash;
+-                ChunkMetas = new FIoStoreTocEntryMeta[Header.TocEntryCount];
+-                for (int i = 0; i < Header.TocEntryCount; i++)
++                if (Version12Layout?.HasEncryptedMetadata == true)
++                {
++                    _encryptedEntryMetadata = archive.ReadBytes(checked((int) Header.TocEntryMetadataSize));
++                }
++                else
+                 {
+-                    ChunkMetas[i] = new FIoStoreTocEntryMeta(archive, replacedIoChunkHashWithIoHash);
++                    ChunkMetas = ReadEntryMetadata(archive);
+                 }
+ 
+                 // OnDemand
+@@ -211,5 +239,46 @@ public FIoStoreTocResource(FArchive Ar, EIoStoreTocReadOptions readOptions = EIo
+                 }
+             }
+         }
++
++        private FIoStoreTocEntryMeta[] ReadEntryMetadata(FArchive archive)
++        {
++            var replacedIoChunkHashWithIoHash = Header.Version >= EIoStoreTocVersion.ReplaceIoChunkHashWithIoHash;
++            var entries = new FIoStoreTocEntryMeta[Header.TocEntryCount];
++            for (var i = 0; i < entries.Length; i++)
++                entries[i] = new FIoStoreTocEntryMeta(archive, replacedIoChunkHashWithIoHash);
++            return entries;
++        }
++
++        // The directory index continues the CTR stream used by the padded chunk ID table.
++        internal byte[] DecryptVersion12DirectoryIndex(byte[] bytes, int beginOffset, int count, FAesKey key)
++        {
++            return bytes.CryptCtr(beginOffset, count, key, _chunkIdsIv!.Bytes, Header.TocChunkIdsSize / Aes.ALIGN);
++        }
++
++        internal void DecryptVersion12Metadata(FAesKey key)
++        {
++            lock (_metadataLock)
++            {
++                if (!RequiresMetadataDecryption) return;
++
++                var ids = _encryptedChunkIds!.ToArray();
++                ids.AsSpan().CryptCtrInPlace(key, _chunkIdsIv!.Bytes);
++                using var chunkArchive = new FByteArchive("Chunk IDs", ids);
++                var chunkIds = chunkArchive.ReadArray<FIoChunkId>(checked((int) Header.TocEntryCount));
++
++                FIoStoreTocEntryMeta[]? chunkMetas = null;
++                if (_encryptedEntryMetadata is not null)
++                {
++                    var entries = _encryptedEntryMetadata.ToArray();
++                    entries.AsSpan().CryptCtrInPlace(key, _entryMetadataIv!.Bytes);
++                    using var metadataArchive = new FByteArchive("Chunk metadata", entries);
++                    chunkMetas = ReadEntryMetadata(metadataArchive);
++                }
++
++                ChunkIds = chunkIds;
++                ChunkMetas = chunkMetas;
++                _metadataDecrypted = true;
++            }
++        }
+     }
+ }
 diff --git a/CUE4Parse/UE4/IO/Objects/FIoStoreTocVersion12Layout.cs b/CUE4Parse/UE4/IO/Objects/FIoStoreTocVersion12Layout.cs
 new file mode 100644
-index 0000000..6d7b4f2
+index 0000000..27c70bf
 --- /dev/null
 +++ b/CUE4Parse/UE4/IO/Objects/FIoStoreTocVersion12Layout.cs
 @@ -0,0 +1,117 @@
@@ -279,9 +574,9 @@ index 0000000..6d7b4f2
 +        CompressionBlocksOffset = ChunkIndicesWithoutPerfectHashOffset + (long) header.TocChunksWithoutPerfectHashCount * sizeof(int);
 +        EncryptionDataOffset = CompressionBlocksOffset + (long) header.TocCompressedBlockEntryCount * FIoStoreTocCompressedBlockEntry.SIZE;
 +
-+        // AES-CTR v12 includes 24 additional bytes in the encryption data after the block table.
++        // The chunk ID and entry metadata IVs follow the compression block IVs in AES-CTR v12.
 +        CompressionMethodsOffset = EncryptionDataOffset + (long) header.EncryptionIVCount * FIoStoreEncryptionIV.Size +
-+                                   (HasEncryptedMetadata ? 24 : 0);
++                                   (HasEncryptedMetadata ? 2 * FIoStoreEncryptionIV.Size : 0);
 +        var compressionMethodsSize = (ulong) header.CompressionMethodNameCount * header.CompressionMethodNameLength;
 +        if (CompressionMethodsOffset > archive.Length || compressionMethodsSize > (ulong) (archive.Length - CompressionMethodsOffset))
 +            throw new ParserException(archive, "Truncated IoStore v12 compression methods");
