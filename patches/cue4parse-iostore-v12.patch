@@ -1,14 +1,92 @@
-From 0e7ee94021c03353bc559fb73ca3dfdf088424ba Mon Sep 17 00:00:00 2001
-From: Codex <codex@users.noreply.github.com>
-Date: Thu, 17 Dec 2026 15:34:38 +0300
-Subject: [PATCH] Parse and validate IoStore v12 unencrypted metadata
-
----
- CUE4Parse/UE4/IO/IoStoreReader.cs             |  3 ++-
- CUE4Parse/UE4/IO/Objects/FIoStoreTocHeader.cs | 19 ++++++++++++---
- .../UE4/IO/Objects/FIoStoreTocResource.cs     | 23 +++++++++++++++----
- 3 files changed, 37 insertions(+), 8 deletions(-)
-
+diff --git a/CUE4Parse.Tests/Fixtures/Tests/IoStoreVersion12LayoutTests.cs b/CUE4Parse.Tests/Fixtures/Tests/IoStoreVersion12LayoutTests.cs
+new file mode 100644
+index 0000000..b0f3960
+--- /dev/null
++++ b/CUE4Parse.Tests/Fixtures/Tests/IoStoreVersion12LayoutTests.cs
+@@ -0,0 +1,83 @@
++using System.Buffers.Binary;
++using CUE4Parse.UE4.Exceptions;
++using CUE4Parse.UE4.IO;
++using CUE4Parse.UE4.IO.Objects;
++using CUE4Parse.UE4.Readers;
++using CUE4Parse.UE4.Versions;
++
++namespace CUE4Parse.Tests.Fixtures;
++
++public class IoStoreVersion12LayoutTests
++{
++    [Theory]
++    [InlineData(false, 180, 222, 246, 278, 314, 354, 386, 458)]
++    [InlineData(true, 192, 234, 306, 338, 390, 430, 462, 542)]
++    public void ReadSignedLayout(bool encrypted, int offsets, int blocks, int methods, int signatures,
++        int hashes, int directory, int metadata, int sourceHashes)
++    {
++        using var archive = new FByteArchive("test.utoc", CreateToc(encrypted), new VersionContainer(EGame.GAME_UE6_0));
++        archive.Position = 5;
++
++        var layout = FIoStoreTocVersion12Layout.Read(archive);
++
++        Assert.Equal(5, archive.Position);
++        Assert.Equal(encrypted, layout.HasEncryptedMetadata);
++        Assert.Equal(offsets, layout.ChunkOffsetsOffset);
++        Assert.Equal(blocks, layout.CompressionBlocksOffset);
++        Assert.Equal(methods, layout.CompressionMethodsOffset);
++        Assert.Equal(signatures, layout.SignaturesOffset);
++        Assert.Equal(16, layout.SignatureSize);
++        Assert.Equal(hashes, layout.BlockHashesOffset);
++        Assert.Equal(directory, layout.DirectoryIndexOffset);
++        Assert.Equal(metadata, layout.EntryMetadataOffset);
++        Assert.Equal(sourceHashes, layout.SourceHashesOffset);
++    }
++
++    [Theory]
++    [InlineData(false)]
++    [InlineData(true)]
++    public void RejectTruncatedToc(bool encrypted)
++    {
++        using var archive = new FByteArchive("test.utoc", CreateToc(encrypted)[..^1], new VersionContainer(EGame.GAME_UE6_0));
++        Assert.Throws<ParserException>(() => FIoStoreTocVersion12Layout.Read(archive));
++    }
++
++    [Fact]
++    public void RejectIncorrectCtrIvCount()
++    {
++        var toc = CreateToc(true);
++        BinaryPrimitives.WriteUInt32LittleEndian(toc.AsSpan(104), 3);
++        using var archive = new FByteArchive("test.utoc", toc, new VersionContainer(EGame.GAME_UE6_0));
++        Assert.Throws<ParserException>(() => FIoStoreTocVersion12Layout.Read(archive));
++    }
++
++    private static byte[] CreateToc(bool encrypted)
++    {
++        // The layout is synthetic; it contains no game data or encryption keys.
++        var toc = new byte[encrypted ? 606 : 522];
++        FIoStoreTocHeader.TOC_MAGIC.CopyTo(toc, 0);
++        toc[16] = (byte) EIoStoreTocVersion.Version12;
++        Set(20, 144);
++        Set(24, 3);
++        Set(28, 2);
++        Set(32, 12);
++        Set(36, 1);
++        Set(40, 32);
++        Set(44, 65536);
++        Set(48, 32);
++        Set(52, 1);
++        toc[80] = (byte) (EIoContainerFlags.Signed | EIoContainerFlags.Indexed | EIoContainerFlags.Compressed |
++                          (encrypted ? EIoContainerFlags.Encrypted : EIoContainerFlags.None));
++        toc[81] = (byte) (encrypted ? EIoEncryptionMethod.AES_CTR : EIoEncryptionMethod.None);
++        Set(84, 2);
++        Set(96, 1);
++        Set(100, 2);
++        Set(104, encrypted ? 2u : 0u);
++        Set(108, encrypted ? 48u : 36u);
++        Set(112, encrypted ? 80u : 72u);
++        Set(encrypted ? 338 : 278, 16);
++        return toc;
++
++        void Set(int offset, uint value) => BinaryPrimitives.WriteUInt32LittleEndian(toc.AsSpan(offset), value);
++    }
++}
 diff --git a/CUE4Parse/UE4/IO/IoStoreReader.cs b/CUE4Parse/UE4/IO/IoStoreReader.cs
 index 39daae6..369b622 100644
 --- a/CUE4Parse/UE4/IO/IoStoreReader.cs
@@ -75,28 +153,32 @@ index 6869474..f4f053c 100644
  
          Ar.Position = Ar.Position.Align(4);
 diff --git a/CUE4Parse/UE4/IO/Objects/FIoStoreTocResource.cs b/CUE4Parse/UE4/IO/Objects/FIoStoreTocResource.cs
-index ca7f28e..72932ba 100644
+index ca7f28e..ade1741 100644
 --- a/CUE4Parse/UE4/IO/Objects/FIoStoreTocResource.cs
 +++ b/CUE4Parse/UE4/IO/Objects/FIoStoreTocResource.cs
-@@ -67,6 +67,17 @@ public FIoStoreTocResource(FArchive Ar, EIoStoreTocReadOptions readOptions = EIo
+@@ -29,6 +29,7 @@ public class FIoStoreTocResource
+         public readonly CompressionMethod[] CompressionMethods;
+         public readonly EIoEncryptionMethod EncryptionMethod;
+         public readonly FIoStoreEncryptionIV[] EncryptionIVs;
++        public readonly FIoStoreTocVersion12Layout? Version12Layout;
+ 
+         public byte[]? GetDirectoryIndexBuffer()
+         {
+@@ -67,6 +68,13 @@ public FIoStoreTocResource(FArchive Ar, EIoStoreTocReadOptions readOptions = EIo
              // Header
              Header = new FIoStoreTocHeader(archive);
  
 +            if (Header.Version == EIoStoreTocVersion.Version12)
 +            {
-+                if (Header.EncryptionMethod == EIoEncryptionMethod.AES_CTR)
-+                    throw new ParserException(Ar, "IoStore v12 AES-CTR metadata requires a different layout that is not supported yet");
-+
-+                // Unencrypted TOC metadata uses 12-byte chunk IDs and 24-byte entry metadata records.
-+                if (Header.TocChunkIdsSize != (long) Header.TocEntryCount * 12 ||
-+                    Header.TocEntryMetadataSize != (long) Header.TocEntryCount * 24)
-+                    throw new ParserException(Ar, "Invalid IoStore v12 chunk ID or metadata section size");
++                Version12Layout = new FIoStoreTocVersion12Layout(archive, Header);
++                if (Version12Layout.HasEncryptedMetadata)
++                    throw new ParserException(Ar, "IoStore v12 AES-CTR metadata is encrypted; its layout is valid, but decryption is not supported yet");
 +            }
 +
              if (Header.Version < EIoStoreTocVersion.PartitionSize)
              {
                  Header.PartitionCount = 1;
-@@ -184,11 +195,15 @@ public FIoStoreTocResource(FArchive Ar, EIoStoreTocReadOptions readOptions = EIo
+@@ -184,13 +192,12 @@ public FIoStoreTocResource(FArchive Ar, EIoStoreTocReadOptions readOptions = EIo
                  {
                      DirectoryIndexBufferOffset = archive.Position;
                  }
@@ -104,18 +186,136 @@ index ca7f28e..72932ba 100644
 -                {
 -                    archive.Position += Header.DirectoryIndexSize;
 -                }
+-
 +                archive.Position += Header.DirectoryIndexSize;
-+            }
- 
-+            if (Header.Version == EIoStoreTocVersion.Version12)
-+            {
-+                // Source hash records follow the entry metadata table in the v12 TOC.
-+                var metadataEnd = archive.Position + Header.TocEntryMetadataSize + (long) Header.TocSourceHashCount * 32;
-+                if (metadataEnd != archive.Length)
-+                    throw new ParserException(Ar, "IoStore v12 metadata and source hashes do not match the TOC length");
              }
  
++            if (Version12Layout is { } layout && archive.Position != layout.EntryMetadataOffset)
++                throw new ParserException(Ar, "IoStore v12 entry metadata offset does not match the section layout");
++
              // Meta
--- 
-2.54.0.windows.1
-
+             if (readOptions.HasFlag(EIoStoreTocReadOptions.ReadTocMeta))
+             {
+diff --git a/CUE4Parse/UE4/IO/Objects/FIoStoreTocVersion12Layout.cs b/CUE4Parse/UE4/IO/Objects/FIoStoreTocVersion12Layout.cs
+new file mode 100644
+index 0000000..6d7b4f2
+--- /dev/null
++++ b/CUE4Parse/UE4/IO/Objects/FIoStoreTocVersion12Layout.cs
+@@ -0,0 +1,117 @@
++using System.Buffers.Binary;
++using CUE4Parse.UE4.Exceptions;
++using CUE4Parse.UE4.Objects.Core.Misc;
++using CUE4Parse.UE4.Readers;
++
++namespace CUE4Parse.UE4.IO.Objects;
++
++/// <summary>
++/// Section offsets in a version 12 TOC, including containers whose metadata is encrypted.
++/// Reading the layout does not decrypt the chunk IDs, directory index, or entry metadata.
++/// </summary>
++public sealed class FIoStoreTocVersion12Layout
++{
++    public FIoStoreTocHeader Header { get; }
++    public bool HasEncryptedMetadata => Header.EncryptionMethod == EIoEncryptionMethod.AES_CTR;
++    public long ChunkIdsOffset => Header.TocHeaderSize;
++    public long ChunkOffsetsOffset { get; }
++    public long PerfectHashSeedsOffset { get; }
++    public long ChunkIndicesWithoutPerfectHashOffset { get; }
++    public long CompressionBlocksOffset { get; }
++    public long EncryptionDataOffset { get; }
++    public long CompressionMethodsOffset { get; }
++    public long SignaturesOffset { get; }
++    public int SignatureSize { get; }
++    public long BlockHashesOffset { get; }
++    public long DirectoryIndexOffset { get; }
++    public long EntryMetadataOffset { get; }
++    public long SourceHashesOffset { get; }
++
++    public static FIoStoreTocVersion12Layout Read(FArchive archive)
++    {
++        var position = archive.Position;
++        try
++        {
++            archive.Position = 0;
++            return new FIoStoreTocVersion12Layout(archive, new FIoStoreTocHeader(archive));
++        }
++        finally
++        {
++            archive.Position = position;
++        }
++    }
++
++    internal FIoStoreTocVersion12Layout(FArchive archive, FIoStoreTocHeader header)
++    {
++        Header = header;
++        if (header.Version != EIoStoreTocVersion.Version12 ||
++            header.TocHeaderSize != FIoStoreTocHeader.SIZE ||
++            header.TocCompressedBlockEntrySize != FIoStoreTocCompressedBlockEntry.SIZE)
++            throw new ParserException(archive, "Invalid IoStore v12 header or compressed block entry size");
++
++        if (header.EncryptionMethod is not (EIoEncryptionMethod.None or EIoEncryptionMethod.AES or EIoEncryptionMethod.AES_CTR))
++            throw new ParserException(archive, "Unknown IoStore v12 encryption method");
++        if (!header.ContainerFlags.HasFlag(EIoContainerFlags.Indexed) && header.DirectoryIndexSize != 0)
++            throw new ParserException(archive, "Unexpected IoStore v12 directory index");
++
++        var chunkIdsSize = (long) header.TocEntryCount * 12;
++        var metadataSize = (long) header.TocEntryCount * 24;
++        if (HasEncryptedMetadata)
++        {
++            chunkIdsSize = (chunkIdsSize + 15) & ~15L;
++            metadataSize = (metadataSize + 15) & ~15L;
++        }
++
++        if (header.TocChunkIdsSize != chunkIdsSize || header.TocEntryMetadataSize != metadataSize)
++            throw new ParserException(archive, "Invalid IoStore v12 chunk ID or entry metadata size");
++
++        var expectedIvCount = HasEncryptedMetadata ? header.TocCompressedBlockEntryCount : 0;
++        if (header.EncryptionIVCount != expectedIvCount)
++            throw new ParserException(archive, "Invalid IoStore v12 compression block IV count");
++
++        ChunkOffsetsOffset = ChunkIdsOffset + chunkIdsSize;
++        PerfectHashSeedsOffset = ChunkOffsetsOffset + (long) header.TocEntryCount * 10;
++        ChunkIndicesWithoutPerfectHashOffset = PerfectHashSeedsOffset + (long) header.TocChunkPerfectHashSeedsCount * sizeof(int);
++        CompressionBlocksOffset = ChunkIndicesWithoutPerfectHashOffset + (long) header.TocChunksWithoutPerfectHashCount * sizeof(int);
++        EncryptionDataOffset = CompressionBlocksOffset + (long) header.TocCompressedBlockEntryCount * FIoStoreTocCompressedBlockEntry.SIZE;
++
++        // AES-CTR v12 includes 24 additional bytes in the encryption data after the block table.
++        CompressionMethodsOffset = EncryptionDataOffset + (long) header.EncryptionIVCount * FIoStoreEncryptionIV.Size +
++                                   (HasEncryptedMetadata ? 24 : 0);
++        var compressionMethodsSize = (ulong) header.CompressionMethodNameCount * header.CompressionMethodNameLength;
++        if (CompressionMethodsOffset > archive.Length || compressionMethodsSize > (ulong) (archive.Length - CompressionMethodsOffset))
++            throw new ParserException(archive, "Truncated IoStore v12 compression methods");
++        SignaturesOffset = CompressionMethodsOffset + (long) compressionMethodsSize;
++        BlockHashesOffset = SignaturesOffset;
++        DirectoryIndexOffset = SignaturesOffset;
++
++        if (header.ContainerFlags.HasFlag(EIoContainerFlags.Signed))
++        {
++            if (SignaturesOffset + sizeof(int) > archive.Length)
++                throw new ParserException(archive, "Truncated IoStore v12 signature area");
++
++            var position = archive.Position;
++            try
++            {
++                SignatureSize = BinaryPrimitives.ReadInt32LittleEndian(archive.ReadBytesAt(SignaturesOffset, sizeof(int)));
++            }
++            finally
++            {
++                archive.Position = position;
++            }
++
++            if (SignatureSize <= 0)
++                throw new ParserException(archive, "Invalid IoStore v12 signature size");
++
++            // The SHA-1 block hashes follow three signatures in the AES-CTR layout, two otherwise.
++            BlockHashesOffset = SignaturesOffset + sizeof(int) + (long) SignatureSize * (HasEncryptedMetadata ? 3 : 2);
++            DirectoryIndexOffset = BlockHashesOffset + (long) header.TocCompressedBlockEntryCount * FSHAHash.SIZE;
++        }
++
++        EntryMetadataOffset = DirectoryIndexOffset + header.DirectoryIndexSize;
++        SourceHashesOffset = EntryMetadataOffset + metadataSize;
++        var end = SourceHashesOffset + (long) header.TocSourceHashCount * 32;
++        if (end != archive.Length)
++            throw new ParserException(archive, "IoStore v12 section sizes do not match the TOC length");
++    }
++}
