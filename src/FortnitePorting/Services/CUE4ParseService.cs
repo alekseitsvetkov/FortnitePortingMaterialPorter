@@ -45,6 +45,7 @@ using FortnitePorting.Framework;
 using FortnitePorting.Models.API.Responses;
 using FortnitePorting.Models.CUE4Parse;
 using FortnitePorting.Models.Information;
+using Newtonsoft.Json.Linq;
 using FortnitePorting.Rendering.Preview;
 using FortnitePorting.Shared.Extensions;
 using FortnitePorting.Views;
@@ -97,6 +98,7 @@ public partial class CUE4ParseService : ObservableObject, IService, IResettable
     private const EGame LATEST_GAME_VERSION = EGame.GAME_UE6_0;
 
     private FortniteVersionResponse? _resolvedVersion;
+    private string? _installedVersion;
     
     public DirectoryInfo CacheFolder => new(Path.Combine(App.ApplicationDataFolder.FullName, ".cache"));
 
@@ -132,6 +134,7 @@ public partial class CUE4ParseService : ObservableObject, IService, IResettable
         }
 
         _resolvedVersion = null;
+        _installedVersion = null;
         
         var stages = GetType()
             .GetMethods(BindingFlags.NonPublic | BindingFlags.Instance)
@@ -155,6 +158,14 @@ public partial class CUE4ParseService : ObservableObject, IService, IResettable
                 continue;
 
             await stageTask;
+
+            if (stageTask is Task<bool> validationTask && !await validationTask)
+            {
+                Provider?.Dispose();
+                Provider = null;
+                Progress = 0;
+                return;
+            }
         }
 
         UpdateStatus(string.Empty);
@@ -181,13 +192,20 @@ public partial class CUE4ParseService : ObservableObject, IService, IResettable
         FemaleLobbyMontages.Clear();
         SetNames.Clear();
         _resolvedVersion = null;
+        _installedVersion = null;
     }
 
     public async Task LoadCoreSessionAsync()
     {
         IsLoading = true;
-        await Initialize();
-        IsLoading = false;
+        try
+        {
+            await Initialize();
+        }
+        finally
+        {
+            IsLoading = false;
+        }
 
         if (!FinishedLoading) return;
 
@@ -228,11 +246,18 @@ public partial class CUE4ParseService : ObservableObject, IService, IResettable
 
         if (AppSettings.Installation.CurrentProfile.FortniteVersion is EFortniteVersion.LatestInstalled or EFortniteVersion.LatestOnDemand)
         {
-            _resolvedVersion = await Api.FortnitePorting.FortniteVersion();
+            if (AppSettings.Installation.CurrentProfile.FortniteVersion is EFortniteVersion.LatestInstalled)
+            {
+                _installedVersion = GetInstalledFortniteVersion(AppSettings.Installation.CurrentProfile.ArchiveDirectory);
+                if (_installedVersion is not null)
+                    Log.Information("Detected installed Fortnite version {Version}", _installedVersion);
+            }
+
+            _resolvedVersion = await Api.FortnitePorting.FortniteVersion(_installedVersion ?? "latest");
             if (_resolvedVersion is not null)
                 Log.Information("Resolved Fortnite Version: {Version}", _resolvedVersion.Version);
             else
-                Log.Warning("Failed to resolve latest Fortnite version keys/mappings from API");
+                Log.Warning("Failed to resolve Fortnite version {Version} keys/mappings from API", _installedVersion ?? "latest");
         }
         
         Log.Information("Installation Type: {Type}", AppSettings.Installation.CurrentProfile.FortniteVersion);
@@ -263,26 +288,70 @@ public partial class CUE4ParseService : ObservableObject, IService, IResettable
         };
     }
 
-    [LoadingStage("Checking for Valid Keys", stage: 1, weight: 1)]
-    private async Task CheckBlackHole()
+    private static string? GetInstalledFortniteVersion(string archiveDirectory)
     {
-        if (AppSettings.Installation.CurrentProfile.FortniteVersion is not EFortniteVersion.LatestInstalled) return;
-        
+        var manifestDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            "Epic", "EpicGamesLauncher", "Data", "Manifests");
+        if (!Directory.Exists(manifestDirectory)) return null;
+
+        var archivePath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(archiveDirectory));
+        foreach (var manifestPath in Directory.EnumerateFiles(manifestDirectory, "*.item"))
+        {
+            try
+            {
+                var manifest = JObject.Parse(File.ReadAllText(manifestPath));
+                if (!string.Equals((string?) manifest["AppName"], "Fortnite", StringComparison.OrdinalIgnoreCase)) continue;
+
+                var installLocation = (string?) manifest["InstallLocation"];
+                if (string.IsNullOrWhiteSpace(installLocation)) continue;
+
+                var manifestArchivePath = Path.GetFullPath(Path.Combine(installLocation, "FortniteGame", "Content", "Paks"));
+                if (!string.Equals(archivePath, manifestArchivePath, StringComparison.OrdinalIgnoreCase)) continue;
+
+                var version = Regex.Match((string?) manifest["AppVersionString"] ?? string.Empty, @"Release-(\d+\.\d+(?:\.\d+)?)(?:-|$)");
+                if (version.Success) return version.Groups[1].Value;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or Newtonsoft.Json.JsonException or ArgumentException)
+            {
+                Log.Warning("Unable to read Epic installation manifest {Path}: {Error}", manifestPath, e.Message);
+            }
+        }
+
+        return null;
+    }
+
+    [LoadingStage("Checking for Valid Keys", stage: 1, weight: 1)]
+    private Task<bool> CheckBlackHole()
+    {
+        if (AppSettings.Installation.CurrentProfile.FortniteVersion is not EFortniteVersion.LatestInstalled)
+            return Task.FromResult(true);
+
         var mainKey = _resolvedVersion?.Keys?.MainKey;
-        if (mainKey is null) return;
+        if (_installedVersion is not null && (mainKey is null || _resolvedVersion?.Version != _installedVersion))
+        {
+            var message = $"The installed Fortnite version is {_installedVersion}. Matching encryption keys and mappings are not yet available from the FortnitePorting API. You can retry when they are published, or use a custom installation profile with valid keys and mappings.";
+            UpdateStatus("Waiting for matching Fortnite version data");
+            Info.Dialog("Fortnite version data unavailable", message);
+            return Task.FromResult(false);
+        }
+
+        if (mainKey is null) return Task.FromResult(true);
         
         var mainPakPath = Path.Combine(AppSettings.Installation.CurrentProfile.ArchiveDirectory,
             "pakchunk0-WindowsClient.pak");
-        if (!File.Exists(mainPakPath)) return;
+        if (!File.Exists(mainPakPath)) return Task.FromResult(true);
 
-        var mainPakReader = new PakFileReader(mainPakPath);
+        using var mainPakReader = new PakFileReader(mainPakPath, Provider!.Versions);
         if (mainPakReader.TestAesKey(new FAesKey(mainKey.Key)))
         {
-            Log.Information("Main key {Key} succeeded on pak {PakName}", mainKey.Key, mainPakPath);
-            return;
+            Log.Information("Main key succeeded on pak {PakName}", mainPakPath);
+            return Task.FromResult(true);
         }
-        
+
+        Log.Warning("Main key rejected for installed Fortnite {Version} (PAK version {PakVersion}, encryption {EncryptionMethod})",
+            _installedVersion ?? _resolvedVersion?.Version ?? "unknown", mainPakReader.Info.Version, mainPakReader.Info.EncryptionMethod);
         BlackHole.Open(isMinigame: false);
+        return Task.FromResult(false);
     }
     
     [LoadingStage("Removing Outdated Cache Files", stage: 2, weight: 1)]
