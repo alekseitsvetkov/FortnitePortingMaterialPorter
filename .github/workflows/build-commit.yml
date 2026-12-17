@@ -19,6 +19,9 @@ jobs:
       - name: Fetch Submodules Recursively
         run: git submodule update --init --recursive
 
+      - name: Apply CUE4Parse IoStore v12 patch
+        run: git -C external/CUE4Parse apply ../../patches/cue4parse-iostore-v12.patch
+
       - name: .NET 10 Setup
         uses: actions/setup-dotnet@v4
         with:

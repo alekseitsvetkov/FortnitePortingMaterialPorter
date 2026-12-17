@@ -1,0 +1,121 @@
+From 0e7ee94021c03353bc559fb73ca3dfdf088424ba Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:34:38 +0300
+Subject: [PATCH] Parse and validate IoStore v12 unencrypted metadata
+
+---
+ CUE4Parse/UE4/IO/IoStoreReader.cs             |  3 ++-
+ CUE4Parse/UE4/IO/Objects/FIoStoreTocHeader.cs | 19 ++++++++++++---
+ .../UE4/IO/Objects/FIoStoreTocResource.cs     | 23 +++++++++++++++----
+ 3 files changed, 37 insertions(+), 8 deletions(-)
+
+diff --git a/CUE4Parse/UE4/IO/IoStoreReader.cs b/CUE4Parse/UE4/IO/IoStoreReader.cs
+index 39daae6..369b622 100644
+--- a/CUE4Parse/UE4/IO/IoStoreReader.cs
++++ b/CUE4Parse/UE4/IO/IoStoreReader.cs
+@@ -132,7 +132,8 @@ public IoStoreReader(FArchive tocStream, Func<string, FArchive> openContainerStr
+                 }
+             }
+ #endif
+-        if (TocResource.Header.Version > EIoStoreTocVersion.Latest)
++        if (TocResource.Header.Version > EIoStoreTocVersion.ContainerEncryptionMethod &&
++            TocResource.Header.Version != EIoStoreTocVersion.Version12)
+         {
+             Log.Warning("Io Store \"{0}\" has unsupported version {1}", Path, (int) TocResource.Header.Version);
+         }
+diff --git a/CUE4Parse/UE4/IO/Objects/FIoStoreTocHeader.cs b/CUE4Parse/UE4/IO/Objects/FIoStoreTocHeader.cs
+index 6869474..f4f053c 100644
+--- a/CUE4Parse/UE4/IO/Objects/FIoStoreTocHeader.cs
++++ b/CUE4Parse/UE4/IO/Objects/FIoStoreTocHeader.cs
+@@ -19,6 +19,8 @@ public enum EIoStoreTocVersion : byte
+     AddedSourceHashes,
+     ContainerEncryptionMethod,
+ 
++    Version12 = 12,
++
+     LatestPlusOne,
+     Latest = LatestPlusOne - 1
+ }
+@@ -62,6 +64,8 @@ public class FIoStoreTocHeader
+     public readonly uint TocChunksWithoutPerfectHashCount;
+     public readonly uint TocSourceHashCount;
+     public uint EncryptionIVCount;
++    public readonly uint TocChunkIdsSize;
++    public readonly uint TocEntryMetadataSize;
+     private readonly uint _reserved8;
+     private readonly ulong[] _reserved9;
+ 
+@@ -92,7 +96,7 @@ public FIoStoreTocHeader(FArchive Ar)
+         TocChunkPerfectHashSeedsCount = Ar.Read<uint>();
+         PartitionSize = Ar.Read<ulong>();
+         TocChunksWithoutPerfectHashCount = Ar.Read<uint>();
+-        if (Ar.Game < GAME_UE6_0)
++        if (Ar.Game < GAME_UE6_0 && Version != EIoStoreTocVersion.Version12)
+         {
+             Ar.Position += sizeof(uint); // _reserved7
+             CustomGameData = Ar.ReadArray<ulong>(5); // _reserved8
+@@ -101,8 +105,17 @@ public FIoStoreTocHeader(FArchive Ar)
+         {
+             TocSourceHashCount = Ar.Read<uint>(); // _reserved7
+             EncryptionIVCount = Ar.Read<uint>(); // _reserved8[0]
+-            _reserved8 = Ar.Read<uint>(); // _reserved8[0]
+-            _reserved9 = Ar.ReadArray<ulong>(4);
++            if (Version == EIoStoreTocVersion.Version12)
++            {
++                TocChunkIdsSize = Ar.Read<uint>();
++                TocEntryMetadataSize = Ar.Read<uint>();
++                Ar.Position += 28;
++            }
++            else
++            {
++                _reserved8 = Ar.Read<uint>(); // _reserved8[0]
++                _reserved9 = Ar.ReadArray<ulong>(4);
++            }
+         }
+ 
+         Ar.Position = Ar.Position.Align(4);
+diff --git a/CUE4Parse/UE4/IO/Objects/FIoStoreTocResource.cs b/CUE4Parse/UE4/IO/Objects/FIoStoreTocResource.cs
+index ca7f28e..72932ba 100644
+--- a/CUE4Parse/UE4/IO/Objects/FIoStoreTocResource.cs
++++ b/CUE4Parse/UE4/IO/Objects/FIoStoreTocResource.cs
+@@ -67,6 +67,17 @@ public FIoStoreTocResource(FArchive Ar, EIoStoreTocReadOptions readOptions = EIo
+             // Header
+             Header = new FIoStoreTocHeader(archive);
+ 
++            if (Header.Version == EIoStoreTocVersion.Version12)
++            {
++                if (Header.EncryptionMethod == EIoEncryptionMethod.AES_CTR)
++                    throw new ParserException(Ar, "IoStore v12 AES-CTR metadata requires a different layout that is not supported yet");
++
++                // Unencrypted TOC metadata uses 12-byte chunk IDs and 24-byte entry metadata records.
++                if (Header.TocChunkIdsSize != (long) Header.TocEntryCount * 12 ||
++                    Header.TocEntryMetadataSize != (long) Header.TocEntryCount * 24)
++                    throw new ParserException(Ar, "Invalid IoStore v12 chunk ID or metadata section size");
++            }
++
+             if (Header.Version < EIoStoreTocVersion.PartitionSize)
+             {
+                 Header.PartitionCount = 1;
+@@ -184,11 +195,15 @@ public FIoStoreTocResource(FArchive Ar, EIoStoreTocReadOptions readOptions = EIo
+                 {
+                     DirectoryIndexBufferOffset = archive.Position;
+                 }
+-                else
+-                {
+-                    archive.Position += Header.DirectoryIndexSize;
+-                }
++                archive.Position += Header.DirectoryIndexSize;
++            }
+ 
++            if (Header.Version == EIoStoreTocVersion.Version12)
++            {
++                // Source hash records follow the entry metadata table in the v12 TOC.
++                var metadataEnd = archive.Position + Header.TocEntryMetadataSize + (long) Header.TocSourceHashCount * 32;
++                if (metadataEnd != archive.Length)
++                    throw new ParserException(Ar, "IoStore v12 metadata and source hashes do not match the TOC length");
+             }
+ 
+             // Meta
+-- 
+2.54.0.windows.1
+

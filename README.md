@@ -65,13 +65,14 @@ Fortnite Porting requires the [.NET SDK](https://dotnet.microsoft.com/download) 
 Clone the repository with its submodules:
 
 ```sh
-git clone https://github.com/h4lfheart/FortnitePorting --recursive
+git clone https://github.com/alekseitsvetkov/FortnitePortingMaterialPorter --recursive
 ```
 
-From the repository root, publish a self-contained build:
+From the repository root, apply the CUE4Parse IoStore v12 metadata patch once and publish a self-contained build:
 
 ```sh
-dotnet publish FortnitePorting -c Release --self-contained -r win-x64 -o "./Release" -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -p:IncludeNativeLibrariesForSelfExtract=true
+git -C external/CUE4Parse apply ../../patches/cue4parse-iostore-v12.patch
+dotnet publish ./src/FortnitePorting -c Release --self-contained -r win-x64 -o "./Release" -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -p:IncludeNativeLibrariesForSelfExtract=true
 ```
 
 ## Links
