@@ -3,6 +3,7 @@ using System.Linq;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using CommunityToolkit.Mvvm.ComponentModel;
+using CUE4Parse_Conversion.Options;
 using CUE4Parse_Conversion.Textures;
 using CUE4Parse.UE4.Assets.Exports.Texture;
 using DynamicData;
@@ -82,7 +83,7 @@ public partial class TextureContainer : ObservableObject
 
     private CTexture? UpdateTexture2DArray(FTexture2DMipMap? mip = null)
     {
-        var textures = ((UTexture2DArray)Texture).DecodeTextureArray(mip);
+        var textures = ((UTexture2DArray)Texture).DecodeTextureArray(mip, new ExportOptions());
         if (textures == null || textures.Length == 0) return null;
         
         return textures.Length < TargetLayerIndex ? textures[0] : textures[TargetLayerIndex];

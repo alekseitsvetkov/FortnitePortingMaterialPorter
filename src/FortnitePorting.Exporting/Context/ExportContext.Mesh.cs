@@ -44,10 +44,7 @@ public partial class ExportContext
 
         try
         {
-            if (FileExportOptions.ExportMorphTargets)
-                mesh.PopulateMorphTargetVerticesData();
-
-            using var convertedMesh = new SkeletalMeshDto(mesh, FileExportOptions.MeshQuality, FileExportOptions.NaniteMeshFormat);
+            using var convertedMesh = new SkeletalMeshDto(mesh, FileExportOptions);
             if (convertedMesh.LODs.Count <= 0) return null;
 
             var files = CreateMeshFormat().BuildSkeletalMesh(mesh.Name, mesh.GetPathName(), FileExportOptions, convertedMesh);
@@ -78,7 +75,7 @@ public partial class ExportContext
 
         try
         {
-            using var convertedMesh = new StaticMeshDto(mesh, FileExportOptions.MeshQuality, FileExportOptions.NaniteMeshFormat);
+            using var convertedMesh = new StaticMeshDto(mesh, FileExportOptions);
             if (convertedMesh.LODs.Count <= 0) return null;
 
             var files = CreateMeshFormat().BuildStaticMesh(mesh.Name, mesh.GetPathName(), FileExportOptions, convertedMesh);
@@ -200,7 +197,7 @@ public partial class ExportContext
 
         try
         {
-            using var convertedMesh = new StaticMeshDto(mesh, FileExportOptions.MeshQuality);
+            using var convertedMesh = new StaticMeshDto(mesh, new ExportOptions(meshQuality: FileExportOptions.MeshQuality));
             if (convertedMesh.LODs.Count <= 0) return null;
 
             var files = CreateMeshFormat().BuildStaticMesh(mesh.Name, mesh.GetPathName(), FileExportOptions, convertedMesh);

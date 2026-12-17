@@ -8,6 +8,7 @@ using CommunityToolkit.Mvvm.Input;
 using CUE4Parse.UE4.Assets.Exports;
 using CUE4Parse.UE4.Assets.Exports.Animation;
 using CUE4Parse.UE4.Assets.Exports.Material;
+using CUE4Parse.UE4.Assets.Exports.Paper2D;
 using CUE4Parse.UE4.Assets.Exports.SkeletalMesh;
 using CUE4Parse.UE4.Assets.Exports.Sound;
 using CUE4Parse.UE4.Assets.Exports.StaticMesh;
@@ -263,7 +264,7 @@ public partial class FilesViewModel(
                         {
                             UUnrealMaterial? parentMaterial = instance;
                             while (parentMaterial is UMaterialInstanceConstant mic)
-                                parentMaterial = mic.Parent;
+                                parentMaterial = mic.Parent?.Load<UUnrealMaterial>();
                             if (parentMaterial is not null)
                                 MaterialPreviewWindow.Preview(parentMaterial);
                         }

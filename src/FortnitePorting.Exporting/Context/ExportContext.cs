@@ -151,28 +151,25 @@ public partial class ExportContext
         {
             case USkeletalMesh skeletalMesh:
             {
-                if (FileExportOptions.ExportMorphTargets)
-                    skeletalMesh.PopulateMorphTargetVerticesData();
-
-                using var dto = new SkeletalMeshDto(skeletalMesh, FileExportOptions.MeshQuality, FileExportOptions.NaniteMeshFormat);
+                using var dto = new SkeletalMeshDto(skeletalMesh, FileExportOptions);
                 WriteExportFiles(path, CreateMeshFormat().BuildSkeletalMesh(skeletalMesh.Name, skeletalMesh.GetPathName(), FileExportOptions, dto));
                 break;
             }
             case UStaticMesh staticMesh:
             {
-                using var dto = new StaticMeshDto(staticMesh, FileExportOptions.MeshQuality, FileExportOptions.NaniteMeshFormat);
+                using var dto = new StaticMeshDto(staticMesh, FileExportOptions);
                 WriteExportFiles(path, CreateMeshFormat().BuildStaticMesh(staticMesh.Name, staticMesh.GetPathName(), FileExportOptions, dto));
                 break;
             }
             case USplineMeshComponent splineMesh:
             {
-                using var dto = new StaticMeshDto(splineMesh, FileExportOptions.MeshQuality);
+                using var dto = new StaticMeshDto(splineMesh, new ExportOptions(meshQuality: FileExportOptions.MeshQuality));
                 WriteExportFiles(path, CreateMeshFormat().BuildStaticMesh(splineMesh.Name, splineMesh.GetPathName(), FileExportOptions, dto));
                 break;
             }
             case USkeleton skeleton:
             {
-                using var dto = new SkeletonDto(skeleton);
+                using var dto = new SkeletonDto(skeleton, FileExportOptions);
                 WriteExportFiles(path, CreateMeshFormat().BuildSkeleton(skeleton.Name, skeleton.GetPathName(), FileExportOptions, dto));
                 break;
             }
@@ -203,7 +200,7 @@ public partial class ExportContext
             }
             case UTexture2DArray textureArray:
             {
-                var textures = textureArray.DecodeTextureArray();
+                var textures = textureArray.DecodeTextureArray(FileExportOptions);
                 if (textures == null) break;
                 
                 for (var layerIndex = 0; layerIndex < textures.Length; layerIndex++)
@@ -254,7 +251,7 @@ public partial class ExportContext
             }
             case ALandscapeProxy landscapeProxy:
             {
-                using var dto = new LandscapeMeshDto(landscapeProxy, ELandscapeFlags.Mesh);
+                using var dto = new LandscapeMeshDto(landscapeProxy, FileExportOptions, ELandscapeFlags.Mesh);
                 WriteExportFiles(path, CreateMeshFormat().BuildStaticMesh(landscapeProxy.Name, landscapeProxy.GetPathName(), FileExportOptions, dto));
                 break;
             }
@@ -453,7 +450,7 @@ public partial class ExportContext
             EImageFormat.TGA => ETextureFormat.Tga,
         };
         
-        fileStream.Write(bitmap?.Encode(format, false, out _));
+        fileStream.Write(bitmap?.Encode(new ExportOptions(textureFormat: format, exportHdrTexturesAsHdr: false), out _));
     }
     
     public string GetExportPath(UObject obj, string ext, bool embeddedAsset = false, bool excludeGamePath = false)
